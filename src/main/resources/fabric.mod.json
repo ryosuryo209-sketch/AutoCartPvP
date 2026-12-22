@@ -1,0 +1,15 @@
+{
+  "schemaVersion": 1,
+  "id": "autocartpvp",
+  "version": "1.0.0",
+  "name": "Auto Cart PvP",
+  "description": "Auto release bow, rail, TNT minecart.",
+  "environment": "client",
+  "entrypoints": { "client": ["com.cartpvp.AutoCartPvP"] },
+  "depends": {
+    "fabricloader": ">=0.15.0",
+    "minecraft": "1.20.1",
+    "fabric-api": "*",
+    "java": ">=17"
+  }
+}
