@@ -5,6 +5,7 @@ import com.google.gson.GsonBuilder;
 import net.fabricmc.api.ClientModInitializer;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
 import net.fabricmc.fabric.api.client.keybinding.v1.KeyBindingHelper;
+import net.fabricmc.fabric.api.client.rendering.v1.WorldRenderEvents;
 import net.fabricmc.fabric.api.event.player.UseBlockCallback;
 import net.fabricmc.loader.api.FabricLoader;
 import net.minecraft.block.AbstractFireBlock;
@@ -41,8 +42,8 @@ public class AutoCartPvP implements ClientModInitializer {
     /** Semua waktu dalam tick (20 tick = 1 detik). */
     static class Config {
         String mode = "BOW";
-        int bowHoldTicks = 4;   // narik busur 0,2 detik
-        int lookTicks = 3;      // lama kamera berputar
+        int bowDrawTicks = 6;   // narik busur 0,3 detik
+        int lookMs = 220;       // lama kamera berputar (milidetik)
         int stepDelay = 1;      // jeda antar aksi
     }
 
@@ -62,8 +63,9 @@ public class AutoCartPvP implements ClientModInitializer {
     private BlockPos firePos;
     private BlockHitResult ground;   // blok tempat rail (mode bow)
 
-    private Vec3d lookTarget;
-    private int lookLeft = 0;
+    private boolean looking = false;
+    private long lookStart;
+    private float fromYaw, fromPitch, turnYaw, turnPitch;
 
     @Override
     public void onInitializeClient() {
@@ -73,6 +75,8 @@ public class AutoCartPvP implements ClientModInitializer {
         modeKey = KeyBindingHelper.registerKeyBinding(new KeyBinding(
                 "key.autocartpvp.mode", InputUtil.Type.KEYSYM, GLFW.GLFW_KEY_B, "category.autocartpvp"));
         ClientTickEvents.END_CLIENT_TICK.register(this::tick);
+        // Kamera digerakkan tiap frame (bukan tiap tick) supaya tidak patah-patah
+        WorldRenderEvents.END.register(context -> turnCamera(MinecraftClient.getInstance().player));
 
         // Mode crossbow: mulai saat kamu sendiri memasang rail
         UseBlockCallback.EVENT.register((player, world, hand, hit) -> {
@@ -114,13 +118,11 @@ public class AutoCartPvP implements ClientModInitializer {
             return;
         }
 
-        turnCamera(player);
-
         if (step == Step.IDLE) {
             if (mode == Mode.BOW) releaseBow(client, player);
             return;
         }
-        if (lookLeft > 0) return;      // tunggu kamera selesai berputar
+        if (looking) return;                // tunggu kamera selesai berputar
         if (wait > 0) {
             wait--;
             return;
@@ -149,7 +151,7 @@ public class AutoCartPvP implements ClientModInitializer {
         if (!player.isUsingItem() || player.getActiveHand() != Hand.MAIN_HAND) return;
         if (!player.getActiveItem().isOf(Items.BOW)) return;
         int held = player.getItemUseTime();
-        if (held < config.bowHoldTicks) return;
+        if (held < config.bowDrawTicks) return;
         if (findSlot(player, AutoCartPvP::isRail) < 0 || findSlot(player, s -> s.isOf(Items.TNT_MINECART)) < 0) {
             message(player, "CART: butuh rail dan TNT minecart di hotbar");
             return;
@@ -282,23 +284,32 @@ public class AutoCartPvP implements ClientModInitializer {
     }
 
     private void lookAt(Vec3d point) {
-        lookTarget = point;
-        lookLeft = Math.max(1, config.lookTicks);
+        ClientPlayerEntity player = MinecraftClient.getInstance().player;
+        if (player == null) return;
+        Vec3d d = point.subtract(player.getEyePos());
+        float yaw = (float) Math.toDegrees(Math.atan2(d.z, d.x)) - 90.0f;
+        float pitch = (float) -Math.toDegrees(Math.atan2(d.y, Math.sqrt(d.x * d.x + d.z * d.z)));
+        fromYaw = player.getYaw();
+        fromPitch = player.getPitch();
+        turnYaw = MathHelper.wrapDegrees(yaw - fromYaw);
+        turnPitch = pitch - fromPitch;
+        lookStart = System.nanoTime();
+        looking = true;
     }
 
     private void turnCamera(ClientPlayerEntity player) {
-        if (lookLeft <= 0) return;
-        Vec3d d = lookTarget.subtract(player.getEyePos());
-        float yaw = (float) Math.toDegrees(Math.atan2(d.z, d.x)) - 90.0f;
-        float pitch = (float) -Math.toDegrees(Math.atan2(d.y, Math.sqrt(d.x * d.x + d.z * d.z)));
-        player.setYaw(player.getYaw() + MathHelper.wrapDegrees(yaw - player.getYaw()) / lookLeft);
-        player.setPitch(player.getPitch() + (pitch - player.getPitch()) / lookLeft);
-        lookLeft--;
+        if (!looking || player == null) return;
+        float t = (System.nanoTime() - lookStart) / (Math.max(1, config.lookMs) * 1_000_000.0f);
+        t = Math.min(t, 1.0f);
+        float eased = t * t * (3.0f - 2.0f * t);   // pelan - cepat - pelan
+        player.setYaw(fromYaw + turnYaw * eased);
+        player.setPitch(fromPitch + turnPitch * eased);
+        if (t >= 1.0f) looking = false;
     }
 
     private void reset() {
         step = Step.IDLE;
-        lookLeft = 0;
+        looking = false;
         wait = 0;
     }
 
