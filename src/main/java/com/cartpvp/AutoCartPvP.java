@@ -14,6 +14,8 @@ import net.minecraft.client.MinecraftClient;
 import net.minecraft.client.network.ClientPlayerEntity;
 import net.minecraft.client.option.KeyBinding;
 import net.minecraft.client.util.InputUtil;
+import net.minecraft.entity.Entity;
+import net.minecraft.entity.projectile.PersistentProjectileEntity;
 import net.minecraft.item.BlockItem;
 import net.minecraft.item.CrossbowItem;
 import net.minecraft.item.ItemStack;
@@ -24,6 +26,7 @@ import net.minecraft.util.Hand;
 import net.minecraft.util.hit.BlockHitResult;
 import net.minecraft.util.hit.HitResult;
 import net.minecraft.util.math.BlockPos;
+import net.minecraft.util.math.Box;
 import net.minecraft.util.math.Direction;
 import net.minecraft.util.math.MathHelper;
 import net.minecraft.util.math.Vec3d;
@@ -33,6 +36,8 @@ import org.lwjgl.glfw.GLFW;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.HashSet;
+import java.util.Set;
 import java.util.function.Predicate;
 
 public class AutoCartPvP implements ClientModInitializer {
@@ -43,17 +48,21 @@ public class AutoCartPvP implements ClientModInitializer {
     static class Config {
         String mode = "BOW";
         int bowDrawTicks = 6;   // narik busur 0,3 detik
-        int lookMs = 220;       // lama kamera berputar (milidetik)
+        int turnMs = 150;       // lama kamera berputar (milidetik)
+        boolean autoShoot = true;
         int stepDelay = 1;      // jeda antar aksi
     }
 
-    private enum Step { IDLE, BOW_RAIL, BOW_CART, XBOW_WAIT_RAIL, XBOW_CART, XBOW_FIRE, XBOW_AIM }
+    private enum Step { IDLE, BOW_RAIL, BOW_CART, XBOW_WAIT_RAIL, XBOW_CART, XBOW_FIRE, XBOW_AIM, XBOW_SHOOT, BOW_TRACK }
 
     private final Gson gson = new GsonBuilder().setPrettyPrinting().create();
     private Config config = new Config();
     private Mode mode = Mode.BOW;
     private KeyBinding toggleKey;
     private KeyBinding modeKey;
+    private KeyBinding shootKey;
+    private final Set<Integer> oldArrows = new HashSet<>();
+    private Vec3d aimPoint;          // titik bidik crossbow
     private boolean enabled = false;
 
     private Step step = Step.IDLE;
@@ -74,6 +83,8 @@ public class AutoCartPvP implements ClientModInitializer {
                 "key.autocartpvp.toggle", InputUtil.Type.KEYSYM, GLFW.GLFW_KEY_V, "category.autocartpvp"));
         modeKey = KeyBindingHelper.registerKeyBinding(new KeyBinding(
                 "key.autocartpvp.mode", InputUtil.Type.KEYSYM, GLFW.GLFW_KEY_B, "category.autocartpvp"));
+        shootKey = KeyBindingHelper.registerKeyBinding(new KeyBinding(
+                "key.autocartpvp.autoshoot", InputUtil.Type.KEYSYM, GLFW.GLFW_KEY_N, "category.autocartpvp"));
         ClientTickEvents.END_CLIENT_TICK.register(this::tick);
         // Kamera digerakkan tiap frame (bukan tiap tick) supaya tidak patah-patah
         WorldRenderEvents.END.register(context -> turnCamera(MinecraftClient.getInstance().player));
@@ -112,6 +123,12 @@ public class AutoCartPvP implements ClientModInitializer {
             message(player, "Mode: " + mode + (enabled ? "" : " (mod masih MATI)"));
         }
 
+        while (shootKey.wasPressed()) {
+            config.autoShoot = !config.autoShoot;
+            saveConfig();
+            message(player, "Auto Shoot: " + (config.autoShoot ? "AKTIF" : "MATI"));
+        }
+
         if (!enabled) return;
         if (client.currentScreen != null) {
             reset();
@@ -129,6 +146,7 @@ public class AutoCartPvP implements ClientModInitializer {
         }
 
         switch (step) {
+            case BOW_TRACK -> trackArrow(client, player);
             case BOW_RAIL -> bowRail(client, player);
             case BOW_CART -> {
                 placeCart(client, player);
@@ -138,9 +156,11 @@ public class AutoCartPvP implements ClientModInitializer {
             case XBOW_CART -> xbowCart(client, player);
             case XBOW_FIRE -> xbowFire(client, player);
             case XBOW_AIM -> {
-                lookAt(Vec3d.ofBottomCenter(railPos).add(0, 0.35, 0));
-                step = Step.IDLE;
+                lookAt(aimPoint);
+                step = config.autoShoot ? Step.XBOW_SHOOT : Step.IDLE;
+                wait = 2;   // beri waktu arah pandang terkirim ke server
             }
+            case XBOW_SHOOT -> xbowShoot(client, player);
             default -> step = Step.IDLE;
         }
     }
@@ -157,17 +177,56 @@ public class AutoCartPvP implements ClientModInitializer {
             return;
         }
 
-        BlockHitResult landing = predictLanding(client, player, held);
+        oldArrows.clear();
+        for (Entity entity : client.world.getEntities()) {
+            if (entity instanceof PersistentProjectileEntity) oldArrows.add(entity.getId());
+        }
         client.options.useKey.setPressed(false);
         client.interactionManager.stopUsingItem(player);
+        step = Step.BOW_TRACK;
+        timeout = 10;
+    }
 
+    /** Cari panah asli yang baru keluar, lalu hitung tempat jatuhnya. */
+    private void trackArrow(MinecraftClient client, ClientPlayerEntity player) {
+        for (Entity entity : client.world.getEntities()) {
+            if (!(entity instanceof PersistentProjectileEntity arrow)) continue;
+            if (oldArrows.contains(arrow.getId()) || arrow.getOwner() != player) continue;
+            aimAtLanding(client, player, arrow);
+            return;
+        }
+        if (--timeout <= 0) {
+            message(player, "CART: panah tidak terdeteksi");
+            step = Step.IDLE;
+        }
+    }
+
+    private void aimAtLanding(MinecraftClient client, ClientPlayerEntity player, PersistentProjectileEntity arrow) {
+        step = Step.IDLE;
+        Vec3d pos = arrow.getPos();
+        Vec3d velocity = arrow.getVelocity();
+        BlockHitResult landing = null;
+        int flight = 0;
+        while (flight < 200 && landing == null) {
+            flight++;
+            Vec3d next = pos.add(velocity);
+            BlockHitResult hit = client.world.raycast(new RaycastContext(pos, next,
+                    RaycastContext.ShapeType.COLLIDER, RaycastContext.FluidHandling.NONE, player));
+            if (hit.getType() == HitResult.Type.BLOCK) landing = hit;
+            pos = next;
+            velocity = velocity.multiply(0.99).add(0, -0.05, 0);
+        }
         if (landing == null || landing.getSide() != Direction.UP) {
             message(player, "CART: panah tidak jatuh di atas blok");
             return;
         }
+        if (flight < (config.turnMs + 49) / 50 + 4) {
+            message(player, "CART: panah terlalu cepat jatuh, bidik lebih tinggi");
+            return;
+        }
         BlockPos clicked = landing.getBlockPos();
         railPos = client.world.getBlockState(clicked).isReplaceable() ? clicked : clicked.up();
-        Vec3d point = Vec3d.ofBottomCenter(clicked).add(0, 1, 0);
+        Vec3d point = new Vec3d(clicked.getX() + 0.5, landing.getPos().y, clicked.getZ() + 0.5);
         if (point.distanceTo(player.getEyePos()) > 4.5) {
             message(player, "CART: jatuhnya terlalu jauh, bidik lebih tinggi");
             return;
@@ -180,26 +239,6 @@ public class AutoCartPvP implements ClientModInitializer {
         lookAt(point);
         step = Step.BOW_RAIL;
         wait = 0;
-    }
-
-    /** Simulasi lintasan panah vanilla untuk mencari blok tempat jatuhnya. */
-    private BlockHitResult predictLanding(MinecraftClient client, ClientPlayerEntity player, int held) {
-        float pull = held / 20.0f;
-        pull = Math.min((pull * pull + pull * 2.0f) / 3.0f, 1.0f);
-        Vec3d velocity = player.getRotationVec(1.0f).multiply(pull * 3.0);
-        Vec3d own = player.getVelocity();
-        velocity = velocity.add(own.x, player.isOnGround() ? 0 : own.y, own.z);
-        Vec3d pos = player.getEyePos().add(0, -0.1, 0);
-
-        for (int i = 0; i < 100; i++) {
-            Vec3d next = pos.add(velocity);
-            BlockHitResult hit = client.world.raycast(new RaycastContext(pos, next,
-                    RaycastContext.ShapeType.COLLIDER, RaycastContext.FluidHandling.NONE, player));
-            if (hit.getType() == HitResult.Type.BLOCK) return hit;
-            pos = next;
-            velocity = velocity.multiply(0.99).add(0, -0.05, 0);
-        }
-        return null;
     }
 
     private void bowRail(MinecraftClient client, ClientPlayerEntity player) {
@@ -225,19 +264,46 @@ public class AutoCartPvP implements ClientModInitializer {
             step = Step.IDLE;
             return;
         }
-        // Api dipasang satu blok di depan rail, di sisi kamu
-        double dx = player.getX() - (railPos.getX() + 0.5);
-        double dz = player.getZ() - (railPos.getZ() + 0.5);
-        Direction toPlayer = Math.abs(dx) > Math.abs(dz)
-                ? (dx > 0 ? Direction.EAST : Direction.WEST)
-                : (dz > 0 ? Direction.SOUTH : Direction.NORTH);
-        firePos = railPos.offset(toPlayer);
-        if (firePos.equals(player.getBlockPos())) {
-            message(player, "CART: rail terlalu dekat, pasang minimal 2 blok di depan");
+        // Jangan sampai klik kanan yang masih ditahan menembak terlalu cepat
+        client.options.useKey.setPressed(false);
+        if (!planShot(client, player)) {
+            message(player, "CART: posisi tidak pas, pasang rail sekitar 4 blok di depan");
             step = Step.IDLE;
             return;
         }
         step = Step.XBOW_CART;
+        wait = 0;
+    }
+
+    /**
+     * Panah crossbow melesat 3,15 blok di tick pertama dan hanya terbakar kalau di titik itu ada api.
+     * Cari titik bidik di cart yang jaraknya lebih dari itu, lalu taruh api tepat di titik tersebut.
+     */
+    private boolean planShot(MinecraftClient client, ClientPlayerEntity player) {
+        Vec3d start = player.getEyePos().add(0, -0.1, 0);
+        double x = railPos.getX() + 0.5, y = railPos.getY(), z = railPos.getZ() + 0.5;
+        Box cart = new Box(x - 0.49, y + 0.0625, z - 0.49, x + 0.49, y + 0.7625, z + 0.49).expand(0.3);
+
+        for (double height = 0.2; height <= 0.75; height += 0.05) {
+            Vec3d aim = new Vec3d(x, y + height, z);
+            Vec3d direction = aim.subtract(start).normalize();
+            var hit = cart.raycast(start, start.add(direction.multiply(6.0)));
+            if (hit.isEmpty() || hit.get().distanceTo(start) <= 3.2) continue;
+
+            BlockPos fire = BlockPos.ofFloored(start.add(direction.multiply(3.15)));
+            if (fire.equals(railPos) || fire.equals(player.getBlockPos()) || !canBurn(client, fire)) continue;
+
+            firePos = fire;
+            aimPoint = aim;
+            return true;
+        }
+        return false;
+    }
+
+    private static boolean canBurn(MinecraftClient client, BlockPos pos) {
+        BlockPos below = pos.down();
+        return client.world.getBlockState(pos).isReplaceable()
+                && client.world.getBlockState(below).isSideSolidFullSquare(client.world, below, Direction.UP);
     }
 
     private void xbowCart(MinecraftClient client, ClientPlayerEntity player) {
@@ -247,14 +313,13 @@ public class AutoCartPvP implements ClientModInitializer {
         }
         lookAt(Vec3d.ofBottomCenter(firePos));
         step = Step.XBOW_FIRE;
-        wait = config.stepDelay;
+        wait = 0;
     }
 
     private void xbowFire(MinecraftClient client, ClientPlayerEntity player) {
         BlockPos below = firePos.down();
-        if (!client.world.getBlockState(firePos).isReplaceable()
-                || !client.world.getBlockState(below).isSideSolidFullSquare(client.world, below, Direction.UP)) {
-            message(player, "CART: tidak bisa pasang api di depan rail");
+        if (!canBurn(client, firePos)) {
+            message(player, "CART: tidak bisa pasang api");
             step = Step.IDLE;
             return;
         }
@@ -266,7 +331,15 @@ public class AutoCartPvP implements ClientModInitializer {
         }
         select(player, AutoCartPvP::isLoadedCrossbow);
         step = Step.XBOW_AIM;
-        wait = config.stepDelay;
+        wait = 0;
+    }
+
+    private void xbowShoot(MinecraftClient client, ClientPlayerEntity player) {
+        step = Step.IDLE;
+        if (!select(player, AutoCartPvP::isLoadedCrossbow)) return;
+        if (client.interactionManager.interactItem(player, Hand.MAIN_HAND).isAccepted()) {
+            player.swingHand(Hand.MAIN_HAND);
+        }
     }
 
     // ---------- BANTUAN ----------
@@ -299,7 +372,7 @@ public class AutoCartPvP implements ClientModInitializer {
 
     private void turnCamera(ClientPlayerEntity player) {
         if (!looking || player == null) return;
-        float t = (System.nanoTime() - lookStart) / (Math.max(1, config.lookMs) * 1_000_000.0f);
+        float t = (System.nanoTime() - lookStart) / (Math.max(1, config.turnMs) * 1_000_000.0f);
         t = Math.min(t, 1.0f);
         float eased = t * t * (3.0f - 2.0f * t);   // pelan - cepat - pelan
         player.setYaw(fromYaw + turnYaw * eased);
